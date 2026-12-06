@@ -1,86 +1,89 @@
 #!/usr/bin/env python3
-"""Entry program for make.fun news-image-20261206.
+"""news-image-20261206 entrypoint.
 
-Validates the pre-rendered front page in assets/entry.png (PNG,
-1024x1024, at most 1 MiB) and copies it byte-for-byte to
-$MAKEFUN_OUTPUT_DIR/entry.png (default /output/entry.png).
+Reads the front page this repository ships (assets/entry.png), makes
+sure it is a well-formed 1024x1024 PNG under the 1 MiB cap, and emits
+an exact copy as $MAKEFUN_OUTPUT_DIR/entry.png (or /output/entry.png).
 
-Standard library only. No network. Fully deterministic: two runs
-write identical bytes.
+Pure standard library, no network access, no randomness, no clock:
+running it twice produces byte-identical output.
 """
+import binascii
 import hashlib
 import os
 import struct
 import sys
-import zlib
+from pathlib import Path
 
-MAX_BYTES = 1048576
-EXPECT_W, EXPECT_H = 1024, 1024
-PNG_SIG = b"\x89PNG\r\n\x1a\n"
-
-
-def fail(msg):
-    print(f"error: {msg}", file=sys.stderr)
-    raise SystemExit(1)
+LIMIT_BYTES = 1_048_576
+SIZE_W, SIZE_H = 1024, 1024
+MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
-def validate_png(data):
-    if len(data) > MAX_BYTES:
-        fail(f"image is {len(data)} bytes, over the 1 MiB limit")
-    if data[:8] != PNG_SIG:
-        fail("not a PNG (bad signature)")
-    pos, w, h = 8, None, None
-    while pos < len(data):
-        if pos + 8 > len(data):
-            fail("truncated chunk header")
-        length = struct.unpack(">I", data[pos:pos + 4])[0]
-        ctype = data[pos + 4:pos + 8]
-        end = pos + 12 + length
-        if end > len(data):
-            fail(f"truncated {ctype!r} chunk")
-        crc_stored = struct.unpack(">I", data[end - 4:end])[0]
-        crc_calc = zlib.crc32(data[pos + 4:end - 4]) & 0xFFFFFFFF
-        if crc_stored != crc_calc:
-            fail(f"bad CRC in {ctype!r} chunk")
-        if ctype == b"IHDR":
-            w, h = struct.unpack(">II", data[pos + 8:pos + 16])
-        if ctype == b"IEND":
-            if end != len(data):
-                fail("trailing bytes after IEND")
+def die(reason):
+    sys.stderr.write("entry error: " + reason + "\n")
+    sys.exit(1)
+
+
+def check_png(buf):
+    """Walk every chunk; return (width, height, sha256) or exit."""
+    total = len(buf)
+    if total > LIMIT_BYTES:
+        die(f"PNG is {total} bytes, over the {LIMIT_BYTES} byte cap")
+    if buf[:8] != MAGIC:
+        die("first 8 bytes are not the PNG magic")
+    cursor = 8
+    width = height = None
+    saw_end = False
+    while cursor < total:
+        if cursor + 8 > total:
+            die("chunk header cut off mid-file")
+        (size,) = struct.unpack_from(">I", buf, cursor)
+        kind = bytes(buf[cursor + 4:cursor + 8])
+        body_end = cursor + 8 + size
+        if body_end + 4 > total:
+            die(f"chunk {kind!r} runs past the end of the file")
+        (stored,) = struct.unpack_from(">I", buf, body_end)
+        # binascii.crc32 covers the chunk type + data, exactly as the
+        # PNG spec defines the stored CRC.
+        actual = binascii.crc32(buf[cursor + 4:body_end]) & 0xFFFFFFFF
+        if stored != actual:
+            die(f"CRC mismatch in {kind!r} chunk")
+        if kind == b"IHDR":
+            (width, height) = struct.unpack_from(">II", buf, cursor + 8)
+        if kind == b"IEND":
+            saw_end = True
+            if body_end + 4 != total:
+                die("junk bytes follow the IEND chunk")
             break
-        pos = end
-    else:
-        fail("no IEND chunk")
-    if (w, h) != (EXPECT_W, EXPECT_H):
-        fail(f"dimensions are {w}x{h}, expected "
-             f"{EXPECT_W}x{EXPECT_H}")
-    return hashlib.sha256(data).hexdigest()
+        cursor = body_end + 4
+    if not saw_end:
+        die("no IEND chunk found")
+    if (width, height) != (SIZE_W, SIZE_H):
+        die(f"image is {width}x{height}, need {SIZE_W}x{SIZE_H}")
+    return width, height, hashlib.sha256(buf).hexdigest()
 
 
-def main():
-    here = os.path.dirname(os.path.abspath(__file__))
-    src = os.path.join(here, "assets", "entry.png")
-    try:
-        with open(src, "rb") as f:
-            data = f.read()
-    except OSError as e:
-        fail(f"cannot read {src}: {e}")
-    digest = validate_png(data)
-    outdir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    os.makedirs(outdir, exist_ok=True)
-    dst = os.path.join(outdir, "entry.png")
-    with open(dst, "wb") as f:
-        f.write(data)
-    with open(dst, "rb") as f:
-        written = f.read()
-    if written != data:
-        fail("verification failed: output differs from source")
-    if hashlib.sha256(written).hexdigest() != digest:
-        fail("verification failed: output sha256 mismatch")
-    print(f"entry.png: {len(data)} bytes, {EXPECT_W}x{EXPECT_H}, "
-          f"sha256 {digest}")
-    print(f"wrote {dst}")
+def run():
+    root = Path(__file__).resolve().parent
+    source = root / "assets" / "entry.png"
+    if not source.is_file():
+        die(f"missing {source}")
+    payload = source.read_bytes()
+    width, height, digest = check_png(payload)
+    target_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / "entry.png"
+    target.write_bytes(payload)
+    echoed = target.read_bytes()
+    if echoed != payload:
+        die("round-trip check failed: output is not the source bytes")
+    if hashlib.sha256(echoed).hexdigest() != digest:
+        die("round-trip check failed: output digest moved")
+    print(f"ok: entry.png {len(payload)} bytes {width}x{height} "
+          f"sha256={digest}")
+    print(f"ok: wrote {target}")
 
 
 if __name__ == "__main__":
-    main()
+    run()
